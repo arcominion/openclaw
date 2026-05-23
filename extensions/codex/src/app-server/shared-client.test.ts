@@ -42,7 +42,24 @@ let clearSharedCodexAppServerClientIfCurrent: typeof import("./shared-client.js"
 let clearSharedCodexAppServerClientIfCurrentAndWait: typeof import("./shared-client.js").clearSharedCodexAppServerClientIfCurrentAndWait;
 let createIsolatedCodexAppServerClient: typeof import("./shared-client.js").createIsolatedCodexAppServerClient;
 let getSharedCodexAppServerClient: typeof import("./shared-client.js").getSharedCodexAppServerClient;
+let getSharedCodexAppServerClientPoolSnapshot: typeof import("./shared-client.js").getSharedCodexAppServerClientPoolSnapshot;
 let resetSharedCodexAppServerClientForTests: typeof import("./shared-client.js").resetSharedCodexAppServerClientForTests;
+
+type PoolLifecycleLogEntry = {
+  event: "create" | "clear" | "clear-all";
+  reason?: string;
+  keyHash?: string;
+  size: number;
+  cleared?: number;
+};
+
+function poolLifecycleEntries(): PoolLifecycleLogEntry[] {
+  return mocks.embeddedAgentLog.debug.mock.calls
+    .filter(
+      (args: unknown[]) => args[0] === "codex app-server shared client pool",
+    )
+    .map((args: unknown[]) => args[1] as PoolLifecycleLogEntry);
+}
 
 async function sendInitializeResult(
   harness: ReturnType<typeof createClientHarness>,
@@ -115,6 +132,7 @@ describe("shared Codex app-server client", () => {
       clearSharedCodexAppServerClientIfCurrentAndWait,
       createIsolatedCodexAppServerClient,
       getSharedCodexAppServerClient,
+      getSharedCodexAppServerClientPoolSnapshot,
       resetSharedCodexAppServerClientForTests,
     } = await import("./shared-client.js"));
   });
@@ -514,6 +532,83 @@ describe("shared Codex app-server client", () => {
     expect(secondCloseAndWait).not.toHaveBeenCalled();
     expect(first.process.stdin.destroyed).toBe(true);
     expect(second.process.stdin.destroyed).toBe(false);
+  });
+
+  it("reports pool growth and clears through the snapshot and lifecycle log", async () => {
+    const first = createClientHarness();
+    const second = createClientHarness();
+    vi.spyOn(CodexAppServerClient, "start")
+      .mockReturnValueOnce(first.client)
+      .mockReturnValueOnce(second.client);
+
+    expect(getSharedCodexAppServerClientPoolSnapshot()).toEqual({ size: 0, keyHashes: [] });
+
+    const firstList = listCodexAppServerModels({
+      timeoutMs: 1000,
+      agentDir: "/tmp/openclaw-agent-one",
+    });
+    await sendInitializeResult(first, "openclaw/0.125.0 (macOS; test)");
+    await sendEmptyModelList(first);
+    await expect(firstList).resolves.toEqual({ models: [] });
+
+    const secondList = listCodexAppServerModels({
+      timeoutMs: 1000,
+      agentDir: "/tmp/openclaw-agent-two",
+    });
+    await sendInitializeResult(second, "openclaw/0.125.0 (macOS; test)");
+    await sendEmptyModelList(second);
+    await expect(secondList).resolves.toEqual({ models: [] });
+
+    const afterCreates = getSharedCodexAppServerClientPoolSnapshot();
+    expect(afterCreates.size).toBe(2);
+    expect(afterCreates.keyHashes).toHaveLength(2);
+    for (const keyHash of afterCreates.keyHashes) {
+      expect(keyHash).toMatch(/^[a-f0-9]{12}$/);
+      expect(keyHash).not.toContain("openclaw-agent");
+      expect(keyHash).not.toContain("/tmp");
+    }
+
+    const createEvents = poolLifecycleEntries().filter((entry) => entry.event === "create");
+    expect(createEvents).toHaveLength(2);
+    expect(createEvents[0]?.size).toBe(1);
+    expect(createEvents[1]?.size).toBe(2);
+    for (const entry of createEvents) {
+      expect(entry.keyHash).toMatch(/^[a-f0-9]{12}$/);
+    }
+
+    expect(clearSharedCodexAppServerClientIfCurrent(first.client)).toBe(true);
+    const afterScopedClear = getSharedCodexAppServerClientPoolSnapshot();
+    expect(afterScopedClear.size).toBe(1);
+
+    const clearEvents = poolLifecycleEntries().filter((entry) => entry.event === "clear");
+    expect(clearEvents.at(-1)).toMatchObject({
+      event: "clear",
+      reason: "if-current",
+      size: 1,
+    });
+    expect(clearEvents.at(-1)?.keyHash).toMatch(/^[a-f0-9]{12}$/);
+
+    clearSharedCodexAppServerClient();
+    expect(getSharedCodexAppServerClientPoolSnapshot()).toEqual({ size: 0, keyHashes: [] });
+    const clearAllEvents = poolLifecycleEntries().filter((entry) => entry.event === "clear-all");
+    expect(clearAllEvents.at(-1)).toEqual({
+      event: "clear-all",
+      cleared: 1,
+      size: 0,
+    });
+  });
+
+  it("does not inflate the pool snapshot when initialize fails", async () => {
+    const harness = createClientHarness();
+    vi.spyOn(CodexAppServerClient, "start").mockReturnValue(harness.client);
+
+    await expect(listCodexAppServerModels({ timeoutMs: 5 })).rejects.toThrow(
+      "codex app-server initialize timed out",
+    );
+
+    expect(getSharedCodexAppServerClientPoolSnapshot().size).toBe(0);
+    const clearEvents = poolLifecycleEntries().filter((entry) => entry.event === "clear");
+    expect(clearEvents.some((entry) => entry.reason === "init-failed")).toBe(true);
   });
 
   it("uses a fresh websocket Authorization header after shared-client token rotation", async () => {

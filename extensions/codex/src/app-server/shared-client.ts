@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { embeddedAgentLog } from "openclaw/plugin-sdk/agent-harness-runtime";
 import { resolveDefaultAgentDir } from "openclaw/plugin-sdk/agent-runtime";
 import {
   applyCodexAppServerAuthProfile,
@@ -13,6 +15,22 @@ import {
 import { resolveManagedCodexAppServerStartOptions } from "./managed-binary.js";
 import { withTimeout } from "./timeout.js";
 
+// Lifecycle observability for the keyed shared-client pool. v1 is
+// observability-only: no eviction policy is applied because the pool does
+// not currently track active-run ownership, and closing a client mid-run
+// would surface as a spurious failure on every concurrent caller. Logs are
+// debug-level so the steady-state "5-6 fixed per-chat agents" case stays
+// quiet, and key labels are hashed so paths / auth profile names / agent
+// dirs never reach the log surface.
+type SharedCodexAppServerClientPoolEvent = "create" | "clear" | "clear-all";
+
+type SharedCodexAppServerClientPoolClearReason =
+  | "explicit"
+  | "init-failed"
+  | "close-handler"
+  | "if-current"
+  | "if-current-and-wait";
+
 type SharedCodexAppServerClientEntry = {
   client?: CodexAppServerClient;
   promise?: Promise<CodexAppServerClient>;
@@ -20,6 +38,11 @@ type SharedCodexAppServerClientEntry = {
 
 type SharedCodexAppServerClientState = {
   clients: Map<string, SharedCodexAppServerClientEntry>;
+};
+
+export type SharedCodexAppServerClientPoolSnapshot = {
+  size: number;
+  keyHashes: string[];
 };
 
 type LegacySharedCodexAppServerClientState = Partial<SharedCodexAppServerClientEntry> & {
@@ -135,7 +158,7 @@ export async function getSharedCodexAppServerClient(options?: {
   } catch (error) {
     const currentEntry = state.clients.get(key);
     if (currentEntry?.promise === sharedPromise) {
-      clearSharedClientEntry(key, currentEntry);
+      clearSharedClientEntry(key, currentEntry, "init-failed");
     }
     throw error;
   }
@@ -192,10 +215,21 @@ export function resetSharedCodexAppServerClientForTests(): void {
   state.clients.clear();
 }
 
+export function getSharedCodexAppServerClientPoolSnapshot():
+  SharedCodexAppServerClientPoolSnapshot {
+  const state = getSharedCodexAppServerClientState();
+  return {
+    size: state.clients.size,
+    keyHashes: [...state.clients.keys()].map(hashPoolKeyForLog),
+  };
+}
+
 export function clearSharedCodexAppServerClient(): void {
   const state = getSharedCodexAppServerClientState();
+  const cleared = state.clients.size;
   const clients = collectSharedClients(state);
   state.clients.clear();
+  logPoolLifecycle("clear-all", { cleared, size: 0 });
   for (const client of clients) {
     client.close();
   }
@@ -211,6 +245,11 @@ export function clearSharedCodexAppServerClientIfCurrent(
   for (const [key, entry] of state.clients) {
     if (entry.client === client) {
       state.clients.delete(key);
+      logPoolLifecycle("clear", {
+        reason: "if-current",
+        keyHash: hashPoolKeyForLog(key),
+        size: state.clients.size,
+      });
       client.close();
       return true;
     }
@@ -232,6 +271,11 @@ export async function clearSharedCodexAppServerClientIfCurrentAndWait(
   for (const [key, entry] of state.clients) {
     if (entry.client === client) {
       state.clients.delete(key);
+      logPoolLifecycle("clear", {
+        reason: "if-current-and-wait",
+        keyHash: hashPoolKeyForLog(key),
+        size: state.clients.size,
+      });
       await client.closeAndWait(options);
       return true;
     }
@@ -244,8 +288,10 @@ export async function clearSharedCodexAppServerClientAndWait(options?: {
   forceKillDelayMs?: number;
 }): Promise<void> {
   const state = getSharedCodexAppServerClientState();
+  const cleared = state.clients.size;
   const clients = collectSharedClients(state);
   state.clients.clear();
+  logPoolLifecycle("clear-all", { cleared, size: 0 });
   await Promise.all(clients.map((client) => client.closeAndWait(options)));
 }
 
@@ -257,16 +303,29 @@ function getOrCreateSharedClientEntry(
   if (!entry) {
     entry = {};
     state.clients.set(key, entry);
+    logPoolLifecycle("create", {
+      keyHash: hashPoolKeyForLog(key),
+      size: state.clients.size,
+    });
   }
   return entry;
 }
 
-function clearSharedClientEntry(key: string, entry: SharedCodexAppServerClientEntry): void {
+function clearSharedClientEntry(
+  key: string,
+  entry: SharedCodexAppServerClientEntry,
+  reason: SharedCodexAppServerClientPoolClearReason = "explicit",
+): void {
   const state = getSharedCodexAppServerClientState();
   if (state.clients.get(key) !== entry) {
     return;
   }
   state.clients.delete(key);
+  logPoolLifecycle("clear", {
+    reason,
+    keyHash: hashPoolKeyForLog(key),
+    size: state.clients.size,
+  });
   entry.client?.close();
 }
 
@@ -275,7 +334,28 @@ function clearSharedClientEntryIfCurrent(key: string, client: CodexAppServerClie
   const entry = state.clients.get(key);
   if (entry?.client === client) {
     state.clients.delete(key);
+    logPoolLifecycle("clear", {
+      reason: "close-handler",
+      keyHash: hashPoolKeyForLog(key),
+      size: state.clients.size,
+    });
   }
+}
+
+function hashPoolKeyForLog(key: string): string {
+  return createHash("sha256").update(key).digest("hex").slice(0, 12);
+}
+
+function logPoolLifecycle(
+  event: SharedCodexAppServerClientPoolEvent,
+  details: {
+    reason?: SharedCodexAppServerClientPoolClearReason;
+    keyHash?: string;
+    size: number;
+    cleared?: number;
+  },
+): void {
+  embeddedAgentLog.debug("codex app-server shared client pool", { event, ...details });
 }
 
 function collectSharedClients(state: SharedCodexAppServerClientState): CodexAppServerClient[] {
